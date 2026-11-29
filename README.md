@@ -29,9 +29,17 @@ python scripts/run_b3.py --gpu 1 --color red
 
 原机器专用的 `activate.sh` 和历史实验命令保留供追溯；换机器时使用自己的 Conda 环境和路径。源码包中的 `requirements-*.freeze.txt` 包含原服务器路径，属于历史环境记录。
 
-## Interactive website
+## 统一网页工作台
 
-The ColorLift Studio web workbench lives in [`website/`](website/). It provides a local scene editor, a demo mode, and an optional bridge to the robosuite model service. See [`website/README.md`](website/README.md) for setup. The web app is not part of B3 training and does not change the frozen model or its evaluation results.
+统一工作台位于 [`website/`](website/)。顶部可以切换「B3 抓取」和「ACT‑PushT」。
+
+- **B3 抓取**：B3 是原抓取项目的实验编号。网页固定运行「方向示范」，请求使用 `controller: "direction"`。旧 B3 策略、命令行和历史记录继续保留。
+- **ACT‑PushT**：支持种子复现、手动摆放 T 块和目标轮廓。运行后显示大幅俯视画面，可切换三维视图、停止运行、返回编辑并回看录像。
+- **结果记录**：本次实验结果位于 [`results/`](results/)，包括 B3 基线、方向示范、ACT‑PushT 回合、视频、图片、JSON 和 CSV。
+
+Windows 双击 `website/启动模型网站.cmd`，等待 WSL 中的模型服务就绪后打开 `http://localhost:4180`。详细安装、模型服务和接口说明见 [`website/README.md`](website/README.md) 与 [`website/API.md`](website/API.md)。
+
+网页使用本机 Ubuntu / WSL 的 CUDA、EGL、MuJoCo 和 robosuite。模型权重留在本机，不会上传到浏览器或 Git 仓库。网站改动不改变冻结 B3 权重和原始评测结果。
 
 ## 权重和完整数据
 
