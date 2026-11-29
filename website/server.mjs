@@ -49,12 +49,28 @@ function finish(run,status) {
 async function proxy(req,res,suffix,method='GET',payload) {
   const controller=new AbortController();
   res.on('close',()=>controller.abort());
+  const requestHeaders = {};
+  if (payload) requestHeaders['Content-Type'] = 'application/json';
+  if (req.headers.range) requestHeaders.Range = req.headers.range;
   const upstream=await fetch(backend+suffix,{method,signal:controller.signal,
-    headers:payload?{'Content-Type':'application/json'}:undefined,body:payload?JSON.stringify(payload):undefined});
+    headers:requestHeaders,body:payload?JSON.stringify(payload):undefined});
   const headers={'Content-Type':upstream.headers.get('Content-Type') || 'application/json','Cache-Control':'no-cache','X-Accel-Buffering':'no'};
-  if(upstream.headers.get('Content-Length'))headers['Content-Length']=upstream.headers.get('Content-Length');
+  for (const name of ['Content-Length', 'Content-Range', 'Accept-Ranges']) {
+    if (upstream.headers.has(name)) headers[name] = upstream.headers.get(name);
+  }
   res.writeHead(upstream.status,headers);
-  if(upstream.body)for await(const chunk of upstream.body){if(res.destroyed)break;res.write(chunk);}
+  if(upstream.body)for await(const chunk of upstream.body){
+    if(res.destroyed)break;
+    if(!res.write(chunk)) await new Promise(resolve => {
+      const ready = () => {
+        res.off('drain', ready);
+        res.off('close', ready);
+        resolve();
+      };
+      res.once('drain', ready);
+      res.once('close', ready);
+    });
+  }
   res.end();
 }
 const server=http.createServer(async(req,res)=>{
@@ -66,8 +82,16 @@ const server=http.createServer(async(req,res)=>{
       if(backend){try{modelStatus=await (await fetch(backend+'/health',{signal:AbortSignal.timeout(3000)})).json();}catch{modelStatus={ready:false,status:'offline',error:'模型服务无法连接'};}}
       return json(res,200,{...CONFIG,mode:backend?'model':'demo',backendConfigured:Boolean(backend),modelStatus,name:'ColorLift Studio'});
     }
+    if (req.method === 'POST' && url.pathname === '/api/pusht/scene') {
+      if (!backend) return json(res, 503, {error: '请从模型网站启动 ACT-PushT'});
+      return await proxy(req, res, '/pusht/scene', 'POST', await body(req));
+    }
     if(req.method==='POST' && url.pathname==='/api/runs') {
       const request=await body(req);
+      if (request.task === 'PushT') {
+        if (!backend) return json(res, 503, {error: '请从模型网站启动 ACT-PushT'});
+        return await proxy(req, res, '/runs', 'POST', request);
+      }
       const scene=validateScene(request);
       const controller=request.controller ?? 'b3';
       if(!['b3','direction'].includes(controller))return json(res,400,{error:'控制器无效'});

@@ -42,7 +42,7 @@
 }
 ```
 
-The optional controller field accepts b3 or direction and defaults to b3. The direction teacher uses simulator object positions to choose a wrist yaw, turns at high clearance, then grasps. Its result source is expert, is judged by the same native collision/contact rules, and is excluded from B3 success statistics. This privileged diagnostic controller is not a learned policy or a training trajectory.
+抓取网页固定发送 `controller: "direction"`，并通过 `modelStatus.controllers` 检查服务支持。直接调用接口时，`controller` 可填 `b3` 或 `direction`，缺省为 `b3`。方向示范根据仿真物块位置选择夹爪朝向，在高处转动后再抓取，结果来源为 `expert`。B3 成功统计使用 `model` 来源的已判分回合。
 
 `x/y`是世界坐标，米；yaw绕竖直轴，弧度。方块4cm，质量/摩擦等由原环境配置。默认相同颜色唯一，共3个物体；颜色顺序与物理slot一一对应，不能把数组顺序当作固定颜色身份。`layout` 是方便复用现有 `reset_layout` 的描述，seed由网关生成；生产环境建议后端计算规范化几何hash并留存运行日志。
 
@@ -81,6 +81,22 @@ data: {"source":"model","status":"completed","success":true,"steps":77,"message"
 ## POST /runs/{id}/cancel
 
 对应公开路径 `/api/runs/{id}/cancel`。请求为空JSON，后端停止控制循环、释放环境资源、广播终止事件。响应 `{"status":"cancelled"}`。建议幂等。
+
+## ACT-PushT
+
+模型健康状态通过 `/api/config.modelStatus.pusht` 返回。它包含 `ready`、`busy`、`model`，权重驻留后 `loaded` 为 true。与 B3 共享一个运行槽。
+
+`POST /api/pusht/scene` 接收 `{"seed":30200000}` 并返回对应的初始布局参数。`POST /api/runs` 接收以下其中一种请求。坐标为米，yaw 为弧度，手动目标保持 0°。
+
+```json
+{"task":"PushT","mode":"random","seed":30200000}
+```
+
+```json
+{"task":"PushT","mode":"manual","seed":30200000,"block":{"x":-0.145,"y":-0.065,"yaw":0.7},"goal":{"x":-0.07,"y":0}}
+```
+
+使用通用运行 ID 订阅事件、取消或读取结果与视频。Push-T 的 `frame` 包含 `block`、`goal`、`eef`、`step`、覆盖率、倾角和两路真实渲染的 JPEG。实时页面展示 `cameras.birdview`，录像仍包含俯视和腕部视角。三维状态与画面由同一次仿真生成。终止时返回 `success`、`steps`、`max_coverage`、`max_tilt` 和 `termination`。取消与执行异常的 `success` 为 null。
 
 ## 原仓库对接位置
 

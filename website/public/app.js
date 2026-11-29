@@ -3,13 +3,13 @@ import { RECORD_KEY, RECORD_LIMIT, STATUS_LABELS, createRecord, recordFrame, fin
 
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const HEX={red:'#e35e53',yellow:'#e9bd47',blue:'#5586d5'};
+const SOURCE_LABELS={demo:'界面演示',expert:'方向示范',model:'B3 模型'};
 const example=()=>[{color:'red',x:-.08,y:.055,yaw:.18},{color:'yellow',x:.075,y:.065,yaw:-.12},{color:'blue',x:.025,y:-.075,yaw:.28}];
 let cubes=example(),target='red',selected='red',view='2d',placing=null,ghost=null,drag=null,running=false;
-let engine='demo',world=null,worldPromise=null,stream=null,runId=null,lastPhase=null,runSession=0;
-let selectedController='b3';
+let world=null,worldPromise=null,stream=null,runId=null,lastPhase=null,runSession=0;
 let history=[],toastTimer=null;
 let runRecords=[],activeRecord=null,recordFilter='all',recordSaveAt=0,recordStorageFailed=false;
-let serviceReady=false,modelStatus=null,statusTimer=null;
+let serviceReady=false,serviceMessage='正在连接模型服务',statusTimer=null;
 try{runRecords=loadRecords(localStorage.getItem(RECORD_KEY));}catch{}
 const clone=v=>JSON.parse(JSON.stringify(v));
 try {
@@ -50,13 +50,13 @@ function renderRecords(){
   $('#records-empty').classList.toggle('hidden',Boolean(shown.length));
   $('.records-table-wrap').classList.toggle('hidden',!shown.length);
   $('#records-empty strong').textContent=runRecords.length?'当前筛选下暂无记录':'从第一次运行开始记录';
-  $('#records-empty span').textContent=runRecords.length?'可切换“全部”，查看其他来源的运行。':'点击“运行抓取演示”，这里会保存布局、阶段与结果。';
+  $('#records-empty span').textContent=runRecords.length?'可切换「全部」，查看其他来源的运行。':'点击「运行方向示范」，这里会保存布局、阶段与结果。';
   const body=$('#record-rows');body.replaceChildren();
   for(const record of shown){
     const row=document.createElement('tr'),date=new Date(record.started_at),statusClass=record.success===true?'success':['error','failed','interrupted'].includes(record.status)?'error':record.status==='running'?'running':'';
     row.dataset.recordId=record.id;
     row.innerHTML=`<td>${escapeHTML(date.toLocaleDateString('zh-CN'))}<small>${escapeHTML(date.toLocaleTimeString('zh-CN',{hour12:false}))}</small></td><td><span class="record-source">${record.source==='demo'?'DEMO':'MODEL'}</span><span class="record-target"><i style="background:${HEX[record.scene.target]}"></i>${LABELS[record.scene.target]}</span></td><td><span class="record-result ${statusClass}">${recordResult(record)}</span></td><td>${Number.isFinite(record.control_steps)?record.control_steps:'—'}</td><td>${numberText(record.max_lift_m===null?null:record.max_lift_m*100)} cm</td><td><div class="record-actions"></div></td>`;
-    row.querySelector('.record-source').textContent={demo:'DEMO',expert:'EXPERT',model:'B3 MODEL'}[record.source] || 'DEMO';
+    row.querySelector('.record-source').textContent=SOURCE_LABELS[record.source];
     for(const [label,action]of [['详情',()=>showRecord(record.id)],['恢复场景',()=>restoreRecord(record.id)]]){
       const button=document.createElement('button');button.textContent=label;button.disabled=label==='恢复场景'&&(running||record.status==='running');button.onclick=action;row.querySelector('.record-actions').append(button);
     }
@@ -149,7 +149,8 @@ function updateUI(){
   $$('.palette-card').forEach(button=>{const color=button.dataset.color,placed=cubes.some(c=>c.color===color);button.classList.toggle('placed',placed);button.classList.toggle('active',selected===color);button.querySelector('.palette-state').textContent=placed?'已放置':'点击放置';button.disabled=running;});
   $$('[data-target]').forEach(button=>{const active=button.dataset.target===target;button.classList.toggle('selected',active);button.setAttribute('aria-pressed',String(active));button.disabled=running;});
   $('#run-button').disabled=running || cubes.length!==3 || !serviceReady;
-  $('#run-note').textContent=cubes.length!==3?`还需放置 ${3-cubes.length} 个方块`:'运行后自动切换至三维视图';
+  const note=serviceReady&&cubes.length!==3?`还需放置 ${3-cubes.length} 个方块`:serviceMessage;
+  if($('#run-note').textContent!==note)$('#run-note').textContent=note;
   ['load-example','clear-scene','import-scene','export-scene'].forEach(id=>$('#'+id).disabled=running);
   $('#undo').disabled=running || !history.length;
   document.body.classList.toggle('running-lock',running);$('#viewport').classList.toggle('running',running);
@@ -204,7 +205,6 @@ async function switchView(next){
   $('#viewport-mode').innerHTML=`<i></i> ${next==='2d'?'SCENE EDITOR':'ROBOT VIEWER'}`;
   $('#placement-hint').classList.remove('invalid');
   $('#placement-hint span').textContent=next==='2d'?'点击方块选中 · 拖动移动 · 沿灰色弧线旋转':'拖动旋转视角 · 滚轮缩放 · 右键平移';
-  $('#demo-watermark').textContent=engine==='demo'?'DEMO · 界面动画演示':'布局预览 · 运行后显示真实仿真';
   $('#demo-watermark').classList.toggle('hidden',next!=='3d');
   if(next==='3d'){
     if(!worldPromise)worldPromise=import('./world.js').then(({createWorld})=>createWorld($('#three-container'))).catch(error=>{console.error(error);$('#webgl-error').classList.remove('hidden');worldPromise=null;return null;});
@@ -259,19 +259,13 @@ $('#file-input').onchange=async event=>{
 };
 
 function setEngine(mode,status=null){
-  modelStatus=status;
-  engine=mode;const demo=mode==='demo';
-  serviceReady=demo||Boolean(status?.ready);
-  $('#engine-status').textContent=demo?'演示引擎就绪':serviceReady?'B3 模型已连接':status?.status==='loading'?'模型加载中':'模型服务未就绪';
-  const direction=selectedController==='direction'&&!demo;
-  $('#engine-name').textContent=demo?'演示模式':direction?'方向示范控制器':status?.model || 'B3 模型';$('#engine-chip').textContent=demo?'DEMO':direction?'EXPERT':'B3';
-  $('#engine-description').textContent=demo?'模型尚未连接 · 可体验完整交互':direction?'真实仿真 · 根据邻块位置调整夹爪朝向':serviceReady?'真实 robosuite · 本机 GPU 推理':status?.error || '正在加载权重和仿真环境…';
-  const picker=$('#controller-picker');
-  picker.classList.toggle('hidden',!serviceReady||demo||!status?.controllers?.includes('direction'));
-  picker.querySelectorAll('[data-controller]').forEach(button=>{button.classList.toggle('selected',button.dataset.controller===selectedController);button.setAttribute('aria-pressed',String(button.dataset.controller===selectedController));});
-  $('#run-button span').textContent=demo?'运行抓取演示':selectedController==='direction'?'运行方向示范':'运行 B3 抓取';
-  $('#footer-mode').textContent=demo?'界面演示，非模型推理结果':serviceReady?'真实 robosuite 仿真 · 示范结果独立统计':'等待模型服务连接';
-  $('#demo-watermark').classList.toggle('hidden',view!=='3d'||!$('#live-frame').classList.contains('hidden'));
+  const supportsDirection=Array.isArray(status?.controllers)&&status.controllers.includes('direction');
+  serviceReady=mode==='model'&&Boolean(status?.ready)&&supportsDirection;
+  if(serviceReady)serviceMessage='运行后显示真实仿真画面';
+  else if(mode==='demo')serviceMessage='请通过「启动模型网站」连接方向示范服务';
+  else if(!status?.ready)serviceMessage=status?.error || '模型服务尚未就绪';
+  else serviceMessage='当前模型服务不支持方向示范';
+  $('#engine-status').textContent=serviceReady?'方向示范可用':'方向示范暂不可用';
   if(!running)updateUI();
 }
 function applyFrame(frame){
@@ -279,12 +273,10 @@ function applyFrame(frame){
   if(activeRecord){recordFrame(activeRecord,frame);if(performance.now()-recordSaveAt>1000){saveRecords();renderRecords();recordSaveAt=performance.now();}}
   if(frame.image){
     $('#live-frame').src=frame.image;$('#live-frame').classList.remove('hidden');
-    if(frame.source==='model'||frame.source==='expert'){
-      world?.setActive(false);$('.camera-presets').classList.add('hidden');
-      $('#viewport').classList.add('live-camera');$('#demo-watermark').classList.add('hidden');
-      $('#placement-hint span').textContent=frame.source==='expert'?'真实 robosuite · 方向示范控制 · 实时相机':'真实 robosuite · B3 模型 · 实时相机';
-      $('#view-description').textContent=frame.source==='expert'?'方向示范仿真':'真实仿真画面';
-    }
+    world?.setActive(false);$('.camera-presets').classList.add('hidden');
+    $('#viewport').classList.add('live-camera');$('#demo-watermark').classList.add('hidden');
+    $('#placement-hint span').textContent='真实 robosuite · 方向示范控制 · 实时相机';
+    $('#view-description').textContent='方向示范仿真';
   }
   else if(world)world.applyFrame(frame);
   $('#metric-steps').innerHTML=`${Number(frame.step)||0}<small> steps</small>`;
@@ -294,9 +286,8 @@ function applyFrame(frame){
   const phase=frame.phase==='hold'?'lift':frame.phase,order=['approach','align','close','lift'],index=order.indexOf(phase);
   $$('#phase-track>div').forEach((node,i)=>{node.classList.toggle('active',i===index);node.classList.toggle('done',index>i);});
   const names={approach:'接近目标',align:'对齐下降',close:'闭合夹爪',lift:'抬升目标',hold:'稳定保持'};
-  const source=frame.source==='expert'?'方向示范中 · ':engine==='demo'?'演示中 · ':'B3运行中 · ';
-  $('#run-status').textContent=source+(names[frame.phase] || frame.phase || '等待状态');
-  if(frame.phase!==lastPhase){lastPhase=frame.phase;log((frame.source==='expert'?'[DIRECTION EXPERT] ':engine==='demo'?'[DEMO] ':'[B3] ')+(names[frame.phase] || frame.phase));}
+  $('#run-status').textContent='方向示范中 · '+(names[frame.phase] || frame.phase || '等待状态');
+  if(frame.phase!==lastPhase){lastPhase=frame.phase;log('[DIRECTION EXPERT] '+(names[frame.phase] || frame.phase));}
 }
 function endRun(message,error=false,result={}){
   if(activeRecord){finishRecord(activeRecord,{...result,status:result.status||(error?'error':'cancelled'),message});activeRecord=null;saveRecords();}
@@ -308,48 +299,34 @@ $('#run-button').onclick=async()=>{
   let scene;
   try{scene=validateScene({cubes,target});}catch(error){toast(error.message,true);return;}
   running=true;runId=null;lastPhase=null;const session=++runSession;
-  const runSource=engine==='demo'?'demo':selectedController==='direction'?'expert':'model';
-  activeRecord=createRecord(scene,runSource);runRecords.unshift(activeRecord);runRecords=runRecords.slice(0,RECORD_LIMIT);saveRecords();renderRecords();
+  activeRecord=createRecord(scene,'expert');runRecords.unshift(activeRecord);runRecords=runRecords.slice(0,RECORD_LIMIT);saveRecords();renderRecords();
   updateUI();$('#run-status').textContent='准备场景…';$('#monitor-dot').classList.add('running');$('#run-progress').style.width='0%';
   $('#metric-steps').innerHTML='0<small> steps</small>';$('#metric-height').innerHTML='0.0<small> cm</small>';$('#metric-hold').innerHTML='0.0<small> s</small>';
   $$('#phase-track>div').forEach(n=>n.classList.remove('active','done'));
   $('#live-frame').classList.add('hidden');
-  log(`提交场景 · ${cubes.length} 个方块 · 目标：${LABELS[target]}${engine==='demo'?' · 演示动画，无模型推理':''}`);
+  log(`提交方向示范场景 · ${cubes.length} 个方块 · 目标 ${LABELS[target]}`);
   try{
     await switchView('3d');
     if(session!==runSession||!running)return;
-    if(!world&&engine==='demo')throw Error('无法创建三维场景，请检查浏览器硬件加速');
     if(world)world.setScene(cubes,target);
-    const response=await fetch('/api/runs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...scene,controller:runSource==='expert'?'direction':'b3'})});
+    const response=await fetch('/api/runs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...scene,controller:'direction'})});
     const result=await response.json();if(!response.ok)throw Error(result.error || '启动失败');
     if(!result.id || !/^[a-zA-Z0-9_-]+$/.test(result.id))throw Error('后端返回了无效的运行编号');
     if(session!==runSession||!running){fetch(`/api/runs/${result.id}/cancel`,{method:'POST'}).catch(()=>{});return;}
     runId=result.id;stream=new EventSource(`/api/runs/${runId}/events`);
-    if(activeRecord){activeRecord.run_id=runId;if(['demo','expert','model'].includes(result.source))activeRecord.source=result.source;saveRecords();renderRecords();}
+    if(activeRecord){activeRecord.run_id=runId;saveRecords();renderRecords();}
     stream.addEventListener('frame',event=>{if(session!==runSession)return;try{applyFrame(JSON.parse(event.data));}catch(error){console.error(error);endRun('收到无效的模型状态',true);}});
     stream.addEventListener('done',event=>{
       if(session!==runSession)return;
-      try{const result=JSON.parse(event.data),demo=result.source==='demo';
-        let message=result.status==='cancelled'?'运行已停止':demo?'演示完成 · 尚未连接训练模型':result.message || (result.success===true?'抓取成功':result.success===false?'抓取未成功':'模型运行结束');
-        if(result.status==='completed'&&(demo||result.success===true)){$('#run-progress').style.width='100%';$$('#phase-track>div').forEach(n=>{n.classList.remove('active');n.classList.add('done');});}
-        if(activeRecord&&['demo','expert','model'].includes(result.source))activeRecord.source=result.source;
+      try{const result=JSON.parse(event.data);
+        const message=result.status==='cancelled'?'运行已停止':result.message || (result.success===true?'抓取成功':result.success===false?'抓取未成功':'方向示范结束');
+        if(result.status==='completed'&&result.success===true){$('#run-progress').style.width='100%';$$('#phase-track>div').forEach(n=>{n.classList.remove('active');n.classList.add('done');});}
         endRun(message,false,result);
       }catch{endRun('无法读取运行结果',true);}
     });
     stream.addEventListener('error',()=>{if(running&&session===runSession){if(runId)fetch(`/api/runs/${runId}/cancel`,{method:'POST'}).catch(()=>{});endRun('状态流连接中断，请检查模型服务后重试',true);}});
   }catch(error){if(session===runSession)endRun(`启动失败：${error.message}`,true);}
 };
-$$('[data-controller]').forEach(button=>button.onclick=()=>{
-  if(running)return;
-  selectedController=button.dataset.controller;
-  $$('[data-controller]').forEach(item=>{item.classList.toggle('selected',item===button);item.setAttribute('aria-pressed',String(item===button));});
-  const direction=selectedController==='direction';
-  $('#run-button span').textContent=direction?'运行方向示范':'运行 B3 抓取';
-  $('#engine-name').textContent=direction?'方向示范控制器':'冻结 B3 模型';
-  $('#engine-chip').textContent=direction?'EXPERT':'B3';
-  $('#engine-description').textContent=direction?'真实仿真 · 根据邻块位置调整夹爪朝向':'真实 robosuite · 本机 GPU 推理';
-  $('#run-note').textContent=direction?'真实仿真结果单独记录，不计入 B3 成功率':'原始冻结策略 · 运行后显示实时相机';
-});
 $('#stop-button').onclick=async()=>{
   if(!running)return;
   const id=runId;
@@ -374,8 +351,8 @@ $$('[data-camera]').forEach(button=>button.onclick=()=>{world?.setCamera(button.
 $('#expand-log').onclick=()=>{const visible=$('#log-panel').classList.toggle('hidden');$('#log-toggle').textContent=visible?'＋':'−';};
 $('#rail-records').onclick=()=>{$('#records-panel').scrollIntoView({behavior:'smooth',block:'start'});};
 function dialog(title,html){$('#dialog-title').textContent=title;$('#dialog-body').innerHTML=html;$('#info-dialog').showModal();}
-$('#connect-button').onclick=()=>dialog('模型连接状态',engine==='model'?`<p><strong>${serviceReady?'B3 模型已连接':'模型服务尚未就绪'}</strong><br>${escapeHTML(modelStatus?.model)}<br>${escapeHTML(modelStatus?.gpu || modelStatus?.error)}</p><p>真实模型工作在本机 Ubuntu / robosuite 中，使用原有双相机输入和阶段控制器。运行后显示真实前方相机画面，结果由原环境判定。</p><p>成功条件：目标相对初始高度抬升超过 4 cm，接触、速度与漂移满足要求并连续保持 2 秒，且未抓错颜色。</p><p>权重 SHA256<br><code>${escapeHTML(modelStatus?.checkpoint_sha256 || '尚未取得')}</code></p><p>每次运行的视频、初始布局、逐步 CSV 和判分 JSON 保存在 <code>机器人项目/results/web_model_runs</code>。</p>`:`<p><strong>当前为演示模式</strong>，运行展示的是程序生成的三维动画。</p><p>本机已支持 B3 模型接入。双击网站目录的 <code>启动模型网站.cmd</code>，等待模型就绪后打开 <code>http://localhost:4180</code>。</p><p>完整后端协议见 <code>API.md</code>。模型权重保留在 Ubuntu，不会交给浏览器或上传公网。</p>`);
-$('#help-button').onclick=()=>dialog('从一个方块开始',`<p><strong>01 / 摆放</strong><br>点击右上角色块，把鼠标移入二维桌面，再单击固定中心。已放置的方块可直接拖动。每种颜色一个方块。</p><p><strong>02 / 旋转</strong><br>选中方块，沿灰色弧线拖动；也可以在属性面板中输入坐标或拖动角度滑块。红色斜线标记重叠区域，无效移动会恢复原位置。</p><p><strong>03 / 运行</strong><br>选择抓取目标，点击运行。界面自动转为三维，实时显示各阶段和状态。当前演示动画不代表模型实际表现。</p><p><strong>快捷键</strong>：Esc 取消摆放，Delete 移除选中方块，Ctrl / ⌘ + Z 撤销。支持场景 JSON 导入和导出。</p>`);
+$('#connect-button').onclick=()=>dialog('方向示范服务',serviceReady?`<p>方向示范控制器在本机 Ubuntu 的 robosuite 环境中运行。工作台显示前方相机画面，抓取结果由仿真环境判定。</p><p>目标需抬升超过 4 cm，并在满足接触、速度和漂移要求的情况下连续保持 2 秒。每局录像、布局和判分可在运行记录中查看。</p>`:`<p>${escapeHTML(serviceMessage)}</p><p>双击网站目录的 <code>启动模型网站.cmd</code>，等待服务就绪后打开 <code>http://localhost:4180</code>。</p>`);
+$('#help-button').onclick=()=>dialog('从一个方块开始',`<p><strong>摆放</strong><br>点击右上角色块，把鼠标移入二维桌面，再单击固定中心。已放置的方块可直接拖动。每种颜色一个方块。</p><p><strong>旋转</strong><br>选中方块，沿灰色弧线拖动，也可以在属性面板中输入坐标或拖动角度滑块。红色斜线标记重叠区域，无效移动会恢复原位置。</p><p><strong>运行</strong><br>选择抓取目标，点击「运行方向示范」。界面显示真实仿真画面和抓取阶段。</p><p>Esc 取消摆放，Delete 移除选中方块，Ctrl / ⌘ + Z 撤销。支持场景 JSON 导入和导出。</p>`);
 $('#close-dialog').onclick=$('#dialog-ok').onclick=()=>$('#info-dialog').close();
 $('#info-dialog').addEventListener('click',event=>{if(event.target===$('#info-dialog')){const r=event.target.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)event.target.close();}});
 
@@ -383,6 +360,6 @@ updateUI();saveRecords();renderRecords();log('工作台就绪 · 在二维视图
 async function refreshService(){
   clearTimeout(statusTimer);
   try{const response=await fetch('/api/config');if(!response.ok)throw Error();const config=await response.json();setEngine(config.mode,config.modelStatus);if(config.mode==='model')statusTimer=setTimeout(refreshService,5000);}
-  catch{serviceReady=false;$('#engine-status').textContent='服务未连接';if(!running)updateUI();statusTimer=setTimeout(refreshService,5000);}
+  catch{setEngine('model',{error:'模型服务无法连接'});statusTimer=setTimeout(refreshService,5000);}
 }
 refreshService();

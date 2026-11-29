@@ -3,7 +3,7 @@ import * as THREE from '/vendor/three.module.js';
 // A lightweight, articulated preview, with the same metric coordinates as the
 // editor. It is not a MuJoCo simulation. Live robosuite camera frames can replace
 // this canvas when a policy backend is connected.
-export function createWorld(container) {
+export function createWorld(container, { pushT = false } = {}) {
   const scene=new THREE.Scene();scene.background=new THREE.Color('#eff2eb');
   const renderer=new THREE.WebGLRenderer({antialias:true,alpha:false});
   renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
@@ -54,6 +54,13 @@ export function createWorld(container) {
   const fingers=[box(.01,.04,.022,metal,-.045,.001,0,gripper),box(.01,.04,.022,metal,.045,.001,0,gripper)];
   const tips=[box(.012,.018,.024,dark,-.045,-.016,0,gripper),box(.012,.018,.024,dark,.045,-.016,0,gripper)];
   const toolDot=sphere(.004,material('#e77543'),gripper);toolDot.position.set(0,.042,.033);
+  const pusher = pushT ? cylinder(.012, .012, .06, metal, robot) : null;
+  gripper.visible = !pushT;
+  const liveArm = new THREE.Group();
+  if (pushT) scene.add(liveArm);
+  const liveLinks = pushT ? Array.from({length: 7}, (_, i) => cylinder(.029, .036, 1, i % 2 ? ivory : white, liveArm)) : [];
+  const liveJoints = pushT ? Array.from({length: 8}, () => sphere(.035, dark, liveArm)) : [];
+  liveArm.visible = false;
   function segment(mesh,a,b){const d=new THREE.Vector3().subVectors(b,a);mesh.position.copy(a).add(b).multiplyScalar(.5);mesh.scale.y=d.length();mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d.normalize());}
   let currentEEF=new THREE.Vector3(-.25,1.12,0),desiredEEF=currentEEF.clone(),currentGap=.08,desiredGap=.08;
   function poseRobot(){
@@ -67,10 +74,25 @@ export function createWorld(container) {
     [shoulder,elbow,end].forEach((p,i)=>{joints[i].position.copy(p);jointCaps[i].position.copy(p).add(new THREE.Vector3(0,0,.025));});
     segment(wrist,end,currentEEF.clone().add(new THREE.Vector3(0,.08,0)));
     gripper.position.copy(currentEEF);fingers[0].position.x=tips[0].position.x=-currentGap/2-.005;fingers[1].position.x=tips[1].position.x=currentGap/2+.005;
+    if (pusher && !liveArm.visible) pusher.position.copy(currentEEF).add(new THREE.Vector3(0, .03, 0));
   }
   const cubeMeshes=new Map(),cubeMaterials={red:material('#df4439',.5,0),yellow:material('#eec134',.5,0),blue:material('#3274ce',.5,0)};
   const cubeEdges=new THREE.EdgesGeometry(new THREE.BoxGeometry(.04,.04,.04));
   const targetRing=new THREE.Mesh(new THREE.RingGeometry(.031,.0335,64),new THREE.MeshBasicMaterial({color:0x81976b,side:THREE.DoubleSide,transparent:true,opacity:.7}));targetRing.rotation.x=-Math.PI/2;targetRing.position.y=.809;scene.add(targetRing);
+  let blockMesh, goalMesh;
+  if (pushT) {
+    outline.visible = targetRing.visible = false;
+    const makeT = (height, mat) => {
+      const group = new THREE.Group();
+      box(.15, height, .0375, mat, 0, 0, -.05625, group);
+      box(.0375, height, .1125, mat, 0, 0, .01875, group);
+      scene.add(group);
+      return group;
+    };
+    blockMesh = makeT(.031, material('#e27943'));
+    goalMesh = makeT(.002, material('#76a365'));
+    blockMesh.visible = goalMesh.visible = false;
+  }
   function syncCubes(cubes){
     for(const [color,mesh]of cubeMeshes)if(!cubes.some(c=>c.color===color)){scene.remove(mesh);mesh.geometry.dispose();cubeMeshes.delete(color);}
     for(const cube of cubes){
@@ -81,7 +103,36 @@ export function createWorld(container) {
   }
   let chosen='red';
   function setScene(cubes,targetColor){chosen=targetColor;syncCubes(cubes);const cube=cubes.find(c=>c.color===targetColor);targetRing.visible=Boolean(cube);if(cube)targetRing.position.set(cube.x,.809,-cube.y);desiredEEF.set(-.25,1.12,0);currentEEF.copy(desiredEEF);currentGap=desiredGap=.08;poseRobot();}
-  function applyFrame(frame){if(frame.eef)desiredEEF.set(frame.eef.x,frame.eef.z,-frame.eef.y);if(Number.isFinite(frame.gripper))desiredGap=frame.gripper;if(frame.cubes)syncCubes(frame.cubes);}
+  function applyFrame(frame){
+    if(frame.eef)desiredEEF.set(frame.eef.x,frame.eef.z,-frame.eef.y);
+    if(Number.isFinite(frame.gripper))desiredGap=frame.gripper;
+    if(frame.cubes)syncCubes(frame.cubes);
+    if (pushT && frame.block && frame.goal) {
+      const {block, goal} = frame;
+      blockMesh.visible = goalMesh.visible = true;
+      blockMesh.position.set(block.x, block.z ?? .817, -block.y);
+      if (block.quaternion) {
+        const [w, x, y, z] = block.quaternion;
+        blockMesh.quaternion.set(x, z, -y, w);
+      } else {
+        blockMesh.rotation.set(0, block.yaw, 0);
+      }
+      goalMesh.position.set(goal.x, .806, -goal.y);
+    }
+    if (pushT && frame.robot_links?.length === liveJoints.length) {
+      const points = frame.robot_links.map(([x, y, z]) => new THREE.Vector3(x, z, -y));
+      liveJoints.forEach((joint, index) => joint.position.copy(points[index]));
+      liveLinks.forEach((link, index) => {
+        const a = points[index], b = points[index + 1];
+        link.visible = a.distanceToSquared(b) > .0001;
+        if (link.visible) segment(link, a, b);
+      });
+      liveArm.add(pusher);
+      pusher.position.copy(desiredEEF).add(new THREE.Vector3(0, .03, 0));
+      liveArm.visible = true;
+      robot.visible = false;
+    }
+  }
   function resize(){const w=container.clientWidth,h=container.clientHeight;if(!w||!h)return;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}
   const observer=new ResizeObserver(resize);observer.observe(container);resize();
   container.addEventListener('pointerdown',event=>{pointer={x:event.clientX,y:event.clientY,button:event.button,id:event.pointerId};container.setPointerCapture(event.pointerId);});

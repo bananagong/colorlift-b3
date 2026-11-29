@@ -22,6 +22,8 @@ import time
 import traceback
 import uuid
 
+from pusht import PUSH_T_MODEL, PushTModel, model_card, preview_layout, validate_scene as validate_pusht
+
 COLORS = ("red", "yellow", "blue")
 
 
@@ -124,6 +126,7 @@ class Service:
         self.error = None
         self.stopping = threading.Event()
         self.identity = {}
+        self.pusht = None
         self.bridge_sha256 = sha(Path(__file__))
         self.thread = threading.Thread(target=self.worker, name="b3-cuda-egl", daemon=True)
         self.thread.start()
@@ -131,7 +134,17 @@ class Service:
     def health(self):
         return {"status": "ready" if self.ready else "error" if self.error else "loading", "ready": self.ready,
                 "error": self.error, "busy": self.active is not None, "model": "B3 frozen seed44",
-                "source": "model", "controllers": ["b3", "direction"], **self.identity}
+                "source": "model", "controllers": ["b3", "direction"], "pusht": self.pusht_health(), **self.identity}
+
+    def pusht_health(self):
+        status = {"model": PUSH_T_MODEL, "busy": self.active is not None}
+        try:
+            if not self.ready:
+                return {**status, "ready": False, "error": self.error or "仿真服务正在初始化"}
+            model_card(getattr(self.args, "pusht_repo", None))
+        except (OSError, ValueError, KeyError) as exc:
+            return {**status, "ready": False, "error": str(exc)}
+        return {**status, "ready": True, "loaded": self.pusht is not None}
 
     @staticmethod
     def normalize_controller(controller):
@@ -140,7 +153,12 @@ class Service:
         return controller
 
     def submit(self, scene, controller="b3"):
-        controller = self.normalize_controller(controller)
+        if scene.get("task") == "PushT":
+            status = self.pusht_health()
+            if not status["ready"]:
+                raise RuntimeError(status["error"])
+        else:
+            controller = self.normalize_controller(controller)
         with self.lock:
             if not self.ready:
                 raise RuntimeError(self.error or "模型正在加载，请稍后重试")
@@ -198,6 +216,15 @@ class Service:
                 except queue.Empty:
                     continue
                 try:
+                    if run.scene["task"] == "PushT":
+                        result = self.rollout_pusht(run)
+                        with self.lock:
+                            self.active = None
+                            run.finish(result)
+                        continue
+                    # Push-T creates its own EGL context on this same worker.
+                    # robosuite's render() uses whichever context is current.
+                    env.sim._render_context_offscreen.gl_ctx.make_current()
                     self.rollout(run, env, model, checkpoint)
                 except Exception as exc:
                     traceback.print_exc()
@@ -213,7 +240,8 @@ class Service:
                     self.ready = True
                 finally:
                     with self.lock:
-                        self.active = None
+                        if self.active == run.id:
+                            self.active = None
         except Exception as exc:
             self.ready = False
             self.error = str(exc)
@@ -221,6 +249,27 @@ class Service:
         finally:
             if env is not None:
                 env.close()
+
+    def rollout_pusht(self, run):
+        import torch
+
+        try:
+            with torch.random.fork_rng(devices=[0]):
+                if self.pusht is None and not run.cancel.is_set():
+                    self.pusht = PushTModel(self.args.pusht_repo)
+                if self.pusht is not None:
+                    return self.pusht.rollout(run, self.args.output)
+            status, termination, message = "cancelled", "cancelled", "已停止"
+        except Exception as exc:
+            if not isinstance(exc, ValueError):
+                traceback.print_exc()
+            status, termination, message = "error", "error", str(exc)
+        result = {"task": "PushT", "source": "model", "run_id": run.id, "scene": run.scene,
+                  "status": status, "success": None, "termination": termination, "steps": run.step,
+                  "message": message}
+        if run.directory:
+            save(run.directory / "result.json", result)
+        return result
 
     def rollout(self, run, env, model, checkpoint):
         import cv2
@@ -399,23 +448,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/health":return self.respond(200,service.health())
         match=re.fullmatch(r"/runs/([a-f0-9]{32})/(events|result|video)",self.path)
         if not match:return self.respond(404,{"error":"接口不存在"})
-        run=service.runs.get(match[1])
-        if not run:return self.respond(404,{"error":"运行不存在或已过期"})
-        action=match[2]
+        run_id, action = match.groups()
+        run = service.runs.get(run_id)
+        if not run:
+            directory = service.args.output / run_id
+            result_path = directory / "result.json"
+            if action in ("video", "result") and result_path.is_file():
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if result.get("task") == "PushT":
+                    if action == "result":
+                        return self.respond(200, result)
+                    if result.get("video") and (directory / "preview.mp4").is_file():
+                        return self.send_video(directory / "preview.mp4")
+                    return self.respond(404, {"error": "本局没有录像"})
+            return self.respond(404, {"error": "运行不存在或已过期"})
         if action=="result":
             return self.respond(200,run.result) if run.result else self.respond(409,{"error":"运行尚未结束"})
         if action=="video":
-            if not run.result or not run.directory or not (run.directory/"front.mp4").exists():return self.respond(409,{"error":"视频尚未生成"})
-            file=run.directory/"front.mp4"
-            size=file.stat().st_size
-            self.send_response(200)
-            self.send_header("Content-Type","video/mp4")
-            self.send_header("Content-Length",str(size))
-            self.end_headers()
-            with file.open("rb") as stream:
-                for block in iter(lambda:stream.read(65536),b""):
-                    self.wfile.write(block)
-            return
+            filename = "preview.mp4" if run.scene.get("task") == "PushT" else "front.mp4"
+            if not run.result or not run.directory or not (run.directory / filename).is_file():
+                return self.respond(409, {"error": "视频尚未生成"})
+            if filename == "preview.mp4" and not run.result.get("video"):
+                return self.respond(404, {"error": "本局没有录像"})
+            return self.send_video(run.directory / filename)
         self.send_response(200)
         self.send_header("Content-Type","text/event-stream; charset=utf-8")
         self.send_header("Cache-Control","no-cache")
@@ -440,12 +495,56 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.close_connection=True
 
+    def send_video(self, file):
+        size = file.stat().st_size
+        start, end = 0, size - 1
+        requested = self.headers.get("Range")
+        if requested:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", requested)
+            if match:
+                first, last = match.groups()
+                if first:
+                    start = int(first)
+                    end = min(int(last), end) if last else end
+                elif last:
+                    start = max(0, size - int(last))
+                else:
+                    start = size
+            if not match or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        remaining = end - start + 1
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(remaining))
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with file.open("rb") as stream:
+                stream.seek(start)
+                while remaining:
+                    block = stream.read(min(65536, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
         service=self.server.service
         try:
             length=int(self.headers.get("Content-Length","0"))
             if not 0<=length<=65536:return self.respond(413,{"error":"请求过大"})
             value=json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/pusht/scene":
+                scene = validate_pusht({"mode": "random", "seed": value.get("seed")})
+                return self.respond(200, preview_layout(scene["seed"]))
             if self.path=="/shutdown":
                 if not service.args.shutdown_token or self.headers.get("X-Local-Control")!=service.args.shutdown_token:
                     return self.respond(403,{"error":"禁止调用"})
@@ -455,6 +554,9 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.server.shutdown,daemon=True).start()
                 return
             if self.path=="/runs":
+                if value.get("task") == "PushT":
+                    run = service.submit(validate_pusht(value), "pusht")
+                    return self.respond(201, {"id": run.id, "task": "PushT", "source": run.source})
                 controller=service.normalize_controller(value.get("controller","b3"))
                 scene=validate_scene(value,allow_touching=controller=="direction")
                 run=service.submit(scene,controller)
@@ -475,6 +577,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo",type=Path,default=Path("/home/banus/colorlift-b3"))
     parser.add_argument("--checkpoint",type=Path)
+    parser.add_argument("--pusht-repo", type=Path,
+                        default=os.environ.get("PUSH_T_REPO", "/home/banus/ACT-PushT-review/source/ACT-推T"))
     parser.add_argument("--gpu",type=int,default=0)
     parser.add_argument("--host",default="127.0.0.1")
     parser.add_argument("--port",type=int,default=8000)

@@ -7,6 +7,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const port=process.env.MODEL_WEB_PORT || '4180';
 const backendPort=process.env.MODEL_BACKEND_PORT || '8000';
 const backendUrl=`http://127.0.0.1:${backendPort}`;
+const pushtRepoArgs=process.env.PUSH_T_REPO ? ['--pusht-repo',process.env.PUSH_T_REPO] : [];
 const linuxPath=path.join(root,'backend','robot_service.py').replace(/^([A-Za-z]):/,(_,drive)=>'/mnt/'+drive.toLowerCase()).replaceAll('\\','/');
 let robot=null,web=null,stopping=false;
 const shutdownToken=randomUUID();
@@ -24,14 +25,17 @@ try{
  let currentWebsite=null;
  try{currentWebsite=await (await fetch(`http://127.0.0.1:${port}/api/config`,{signal:AbortSignal.timeout(3000)})).json();}catch{}
  if(currentWebsite?.name==='ColorLift Studio'&&currentWebsite.mode==='model'&&currentWebsite.modelStatus?.ready){
+   if(!currentWebsite.modelStatus.pusht)throw Error('旧版模型网站仍在运行。请关闭原启动窗口后重新启动。');
    console.log(`模型工作台已在运行，正在打开 http://localhost:${port}`);
    openBrowser(`http://localhost:${port}`);
  }else{
  let existing=null;
  try{existing=await (await fetch(backendUrl+'/health',{signal:AbortSignal.timeout(2000)})).json();}catch{}
  if(existing?.source!=='model'){
-   robot=spawn('wsl.exe',['-d','Ubuntu-22.04','--','/home/banus/colorlift-b3/.venv/bin/python','-u',linuxPath,'--port',backendPort,'--gpu','0','--shutdown-token',shutdownToken],{stdio:'inherit',windowsHide:true});
+   robot=spawn('wsl.exe',['-d','Ubuntu-22.04','--','/home/banus/colorlift-b3/.venv/bin/python','-u',linuxPath,'--port',backendPort,'--gpu','0','--shutdown-token',shutdownToken,...pushtRepoArgs],{stdio:'inherit',windowsHide:true});
    robot.on('error',error=>console.error('无法启动 Ubuntu 模型服务：',error.message));
+ }else if(!existing.pusht){
+   throw Error('旧版模型服务仍占用端口。请关闭原启动窗口后重新启动。');
  }
  console.log('正在等待 B3 权重和 robosuite 环境加载…');
  let ready=false;
